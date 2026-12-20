@@ -11,6 +11,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { CreateGameSessionDto } from './dto/create-game-session.dto';
 import { GameSessionGateway } from './game-session/game-session.gateway';
 import { RedisService } from '@/redis/redis.service';
+import { InviteStatus } from '@/generated/prisma/enums';
+import { SocketService } from '@/sockets/socket.service';
 
 type UiSessionStatus = 'WAITING' | 'ACTIVE' | 'FINISHED';
 type SessionPhase = 'waiting' | 'question' | 'summary' | 'completed';
@@ -62,6 +64,7 @@ export class GameSessionService implements OnModuleInit {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly socketService: SocketService,
     @Inject(forwardRef(() => GameSessionGateway))
     private readonly gateway: GameSessionGateway,
     private readonly redisService: RedisService,
@@ -400,6 +403,58 @@ export class GameSessionService implements OnModuleInit {
   }
 
   async create(hostId: string, dto: CreateGameSessionDto) {
+    const session = {
+      id: crypto.randomUUID(),
+      hostId: '123',
+      config: {
+        players: [
+          {
+            id: '123', // Być może rozbijemy na twitchId i guestId żeby inaczej je procedować
+            inviteStatus: 'PENDING',
+            timeMs: 0,
+            points: 0,
+          },
+        ],
+        rules: [
+          {
+            chipGuessId: 'game',
+            chipById: 'character',
+            chipFilterIds: [],
+            difficulty: 1,
+            questionsCount: 3,
+          },
+          {
+            chipGuessId: 'game',
+            chipById: 'character',
+            chipFilterIds: [],
+            difficulty: 1,
+            questionsCount: 3,
+          },
+        ],
+        options: {
+          type: 'PRIVATE',
+          timePerAnswer: 10,
+          allowObstacles: false,
+        },
+      },
+      status: 'NotStarted',
+    };
+    await this.redisService.set(
+      `session:${session.id}`,
+      JSON.stringify(session),
+    );
+
+    for (const player of session.config.players) {
+      if (player.id === hostId) {
+        continue;
+      }
+
+      this.socketService.emitSessionInvitations(session.config.players, {
+        sessionId: session.id,
+        hostId,
+      });
+    }
+
     const type = dto.type;
 
     const host = await this.prisma.user.findUnique({
@@ -469,44 +524,31 @@ export class GameSessionService implements OnModuleInit {
     const communityId =
       type === 'COMMUNITY' ? host.ownedCommunity?.id : undefined;
 
-    const session = await this.prisma.gameSession.create({
-      data: {
-        hostId,
-        gameConfig: {
-          connect: { id: dto.gameConfigId },
-        },
-        players: {
-          create: allPlayerIds.map((userId) => ({ userId })),
-        },
-        type: type,
-        community: communityId
-          ? {
-              connect: {
-                id: communityId,
-              },
-            }
-          : undefined,
-      },
-      include: {
-        gameConfig: {
-          include: { rules: true, options: true },
-        },
-        players: true,
-      },
-    });
-
-    for (const player of session.players) {
-      if (player.userId === hostId) {
-        continue;
-      }
-
-      this.gateway.server.to(player.userId).emit('session:invited', {
-        sessionId: session.id,
-        hostId,
-        hostName: host.displayName,
-        hostAvatar: host.avatarUrl,
-      });
-    }
+    // const session = await this.prisma.gameSession.create({
+    //   data: {
+    //     hostId,
+    //     gameConfig: {
+    //       connect: { id: dto.gameConfigId },
+    //     },
+    //     players: {
+    //       create: allPlayerIds.map((userId) => ({ userId })),
+    //     },
+    //     type: type,
+    //     community: communityId
+    //       ? {
+    //           connect: {
+    //             id: communityId,
+    //           },
+    //         }
+    //       : undefined,
+    //   },
+    //   include: {
+    //     gameConfig: {
+    //       include: { rules: true, options: true },
+    //     },
+    //     players: true,
+    //   },
+    // });
 
     return session;
   }
